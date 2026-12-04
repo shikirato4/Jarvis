@@ -39,6 +39,12 @@ from .local_profiles import (
     registered_local_model_profiles,
 )
 from .nvidia_nim import NvidiaNimProvider
+from .providers import (
+    AnthropicProvider,
+    BUILTIN_PROVIDER_ENDPOINTS,
+    ProviderSpec,
+    build_provider_from_spec,
+)
 from .registry import ProviderRegistry
 from .router import ModelRouter
 from .service import ModelService
@@ -58,6 +64,10 @@ __all__ = [
     "ModelProfile",
     "ModelRouter",
     "ModelService",
+    "AnthropicProvider",
+    "BUILTIN_PROVIDER_ENDPOINTS",
+    "ProviderSpec",
+    "build_provider_from_spec",
     "ProviderRegistry",
     "LLMMode",
     "ProviderCapabilities",

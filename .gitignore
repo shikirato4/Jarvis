@@ -35,3 +35,9 @@ models/qwen_image_turbo/
 models/llm/
 unsloth_compiled_cache/
 scripts/llamacpp_tools/
+
+# Node / Rust / Tauri build artifacts
+node_modules/
+**/node_modules/
+desktop/tauri-app/src-tauri/target/
+native/jarvis-hands/target/

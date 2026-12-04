@@ -3,12 +3,13 @@ from __future__ import annotations
 import re
 import json
 import logging
+from functools import lru_cache
 from typing import ClassVar
 import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from jarvis.capability_manifest import build_capability_manifest
 from jarvis.models_runtime.base import ModelMessage
@@ -19,6 +20,8 @@ SCAFFOLD_MARKER = "[PRE-LORA AGENTIC SCAFFOLD v1]"
 FULL_CHARTER_MARKER = "[FULL PRE-LORA IDENTITY CHARTER v2]"
 UNIVERSE_MARKER = "[JARVIS CAPABILITY UNIVERSE — CONCEPTUAL, NOT AVAILABILITY]"
 CAPABILITY_MARKER = "[CURRENT JARVIS CAPABILITY MANIFEST — EXECUTION AUTHORITY]"
+SKILLS_INDEX_MARKER = "[AVAILABLE SKILLS INDEX — PROGRESSIVE DISCLOSURE]"
+SECOND_BRAIN_MARKER = "[SECOND BRAIN WORKSPACE CONTEXT]"
 SCHEMA_MARKER = "[RELEVANT DETAILED TOOL SCHEMAS]"
 SKILLS_MARKER = "[RELEVANT SKILLS — DOMAIN PROCEDURES]"
 
@@ -30,21 +33,23 @@ _GENERIC_OPERATION_TOKENS = frozenset(
 )
 
 
-def _word_tokens(value: str) -> set[str]:
+@lru_cache(maxsize=2048)
+def _word_tokens(value: str) -> frozenset[str]:
     folded = "".join(
         character
         for character in unicodedata.normalize("NFKD", value.casefold())
         if not unicodedata.combining(character)
     )
-    return {
+    return frozenset(
         token
         for token in re.findall(r"[^\W_]+", folded, flags=re.UNICODE)
         if token not in _RETRIEVAL_STOPWORDS and not token.isdigit()
-    }
+    )
 
 
-def _semantic_tokens(value: str) -> set[str]:
-    return {token[:5] if len(token) >= 5 else token for token in _word_tokens(value)}
+@lru_cache(maxsize=2048)
+def _semantic_tokens(value: str) -> frozenset[str]:
+    return frozenset(token[:5] if len(token) >= 5 else token for token in _word_tokens(value))
 
 
 class AgenticPromptProfile(StrEnum):
@@ -159,6 +164,10 @@ class AgenticPromptPolicy:
     max_schema_tokens: int = 2_400
     # Optional provider of domain-skill context for the current user query.
     skills_provider: Callable[[str], str] | None = None
+    # Optional provider of compact, prefix-cache-stable <available_skills> index.
+    skills_index_provider: Callable[[Iterable[str] | None], str] | None = None
+    # Optional provider of Second Brain (AGENTS.md + _context/index.md) grounding.
+    second_brain_provider: Callable[[], str] | None = None
 
     @property
     def static_prompt(self) -> str:
@@ -323,11 +332,19 @@ class AgenticPromptPolicy:
             (index for index, message in enumerate(updated) if message.role == "system"),
             None,
         )
-        dynamic = self.capability_context(all_tools if all_tools is not None else tools)
+        canonical_tools = all_tools if all_tools is not None else tools
+        dynamic = self.capability_context(canonical_tools)
+        skills_index = self._skills_index_layer(canonical_tools)
+        second_brain = self._second_brain_layer()
         schemas = self.schema_context(tools)
+        # Keep stable session-level layers first so LLM prefix/KV caches stay warm.
         layers = [self.static_prompt_for_budget(emergency=emergency)]
         if dynamic:
             layers.append(dynamic)
+        if skills_index:
+            layers.append(skills_index)
+        if second_brain:
+            layers.append(second_brain)
         if schemas:
             layers.append(schemas)
         skills_layer = self._skills_layer_for(updated)
@@ -341,6 +358,38 @@ class AgenticPromptPolicy:
         content = self._remove_managed_layers(updated[system_index].content).rstrip()
         updated[system_index].content = f"{content}\n\n{addition}" if content else addition
         return updated
+
+    def _second_brain_layer(self) -> str:
+        """Render cached Second Brain AGENTS.md / _context grounding when present."""
+        if self.second_brain_provider is None:
+            return ""
+        try:
+            text = self.second_brain_provider()
+        except Exception as exc:
+            logging.getLogger("jarvis.memory").warning(
+                "second_brain_provider_failed", extra={"error": str(exc)}
+            )
+            return ""
+        if not text:
+            return ""
+        return f"{SECOND_BRAIN_MARKER}\n{text}"
+
+    def _skills_index_layer(self, canonical_tools: list[dict[str, Any]]) -> str:
+        """Render the compact <available_skills> index filtered by active capability families."""
+        if self.skills_index_provider is None:
+            return ""
+        manifest = build_capability_manifest(AgenticPromptPolicy._unique_tools(canonical_tools))
+        available_families = set(manifest.keys()) if manifest else None
+        try:
+            index_text = self.skills_index_provider(available_families)
+        except Exception as exc:
+            logging.getLogger("jarvis.skills_runtime").warning(
+                "skills_index_provider_failed", extra={"error": str(exc)}
+            )
+            return ""
+        if not index_text:
+            return ""
+        return f"{SKILLS_INDEX_MARKER}\n{index_text}"
 
     def _skills_layer_for(self, messages: list[ModelMessage]) -> str:
         """Render matching domain skills for the latest user message, if any."""
@@ -390,6 +439,9 @@ class AgenticPromptPolicy:
         "files": "Buscar, listar y abrir archivos locales.",
         "terminal": "Comandos acotados con revision de seguridad.",
         "memory": "Guardar y recuperar hechos duraderos del usuario.",
+        "skills": "skills.list/view: carga skills de <available_skills>.",
+        "agents": "agents.delegate/delegate_batch: subagentes paralelos.",
+        "overlay": "overlay.draw/clear: anotaciones visuales en pantalla.",
     }
 
     @staticmethod
@@ -459,6 +511,8 @@ class AgenticPromptPolicy:
                 FULL_CHARTER_MARKER,
                 UNIVERSE_MARKER,
                 CAPABILITY_MARKER,
+                SKILLS_INDEX_MARKER,
+                SECOND_BRAIN_MARKER,
                 SCHEMA_MARKER,
                 SKILLS_MARKER,
             )

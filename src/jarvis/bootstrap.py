@@ -270,7 +270,10 @@ from jarvis.voice_runtime.backends import (
 )
 from jarvis.voice_runtime.backend_edge_tts import EdgeTTSProvider
 from jarvis.voice_runtime.backend_elevenlabs import ElevenLabsTTSProvider
-from jarvis.voice_runtime.gemini_live import GeminiLiveConversationService
+from jarvis.voice_runtime.gemini_live import (
+    GeminiLiveConversationService,
+    build_live_agent_delegation_bridge,
+)
 from jarvis.face_guard.service import FaceGuardService
 from jarvis.face_guard.opencv_backend import OpenCVCamera, OpenCVFaceEngine
 from jarvis.voice_runtime.backend_openvoice import OpenVoiceProvider
@@ -279,7 +282,15 @@ from jarvis.voice_runtime.coqui_tts import CoquiXTTSProvider
 from jarvis.voice_runtime.stt import STTService
 from jarvis.voice_runtime.tts import TTSService
 from jarvis.voice_runtime.voice_clone_manager import VoiceCloneManager
-from jarvis.skills_runtime import SkillRegistry, SkillService
+from jarvis.skills_runtime import SkillRegistry, SkillService, register_skill_actions
+from jarvis.mcp_runtime import McpClientManager, load_mcp_config_file
+from jarvis.plugins_runtime import PluginHookBus, PluginManager
+from jarvis.agent_runtime.delegation import SubagentDelegator, register_delegation_actions
+from jarvis.hud_runtime.overlay import OverlayHub, register_overlay_actions
+from jarvis.gateway_runtime import GatewayService
+from jarvis.memory.second_brain import SecondBrainService
+from jarvis.ops.traces import TraceRecorder
+from jarvis.security_runtime.sandbox import SandboxPolicy, SandboxRunner
 
 
 @dataclass
@@ -292,6 +303,15 @@ class JarvisApplication:
     state_manager: RuntimeStateManager
     capability_registry: CapabilityRegistry
     skills_service: SkillService
+    mcp_manager: McpClientManager
+    plugin_manager: PluginManager
+    subagent_delegator: SubagentDelegator
+    overlay_hub: OverlayHub
+    gateway_service: GatewayService
+    second_brain_service: SecondBrainService
+    trace_recorder: TraceRecorder
+    sandbox_runner: SandboxRunner
+    gemini_live_service: GeminiLiveConversationService | None
     action_registry: ActionRegistry
     action_router: ActionRouter
     action_executor: ActionExecutor
@@ -1473,10 +1493,12 @@ def build_application(settings: Settings | None = None) -> JarvisApplication:
         event_bus,
         logger=logger,
     )
+    plugin_hook_bus = PluginHookBus()
     action_executor = ActionExecutor(
         router,
         security_gate=TypedActionSecurityGate(),
         event_sink=event_bus.publish,
+        hook_bus=plugin_hook_bus,
     )
     neural_router_shadow = None
     if settings.neural_router_shadow_enabled:
@@ -1499,6 +1521,23 @@ def build_application(settings: Settings | None = None) -> JarvisApplication:
             seed=42,
         )
     skills_service = _build_skills_service(settings, logger)
+    second_brain_service = SecondBrainService(settings.resolved_workspace_root)
+    trace_recorder = TraceRecorder(
+        jsonl_path=settings.resolved_logs_dir / "tool_traces.jsonl"
+    )
+    plugin_hook_bus.register(
+        "second-brain-raw-guard",
+        "pre_tool_call",
+        second_brain_service.pre_tool_call_guard,
+    )
+    plugin_hook_bus.register(
+        "ops-trace-recorder",
+        "post_tool_call",
+        trace_recorder.record_post_tool_call,
+    )
+    sandbox_runner = SandboxRunner(
+        SandboxPolicy(workspace_root=settings.resolved_workspace_root)
+    )
     agent_controller = AgentController(
         infer_model=model_service.infer,
         stream_model=model_service.stream,
@@ -1517,6 +1556,10 @@ def build_application(settings: Settings | None = None) -> JarvisApplication:
             skills_provider=skills_service.skills_context
             if settings.skills_enabled
             else None,
+            skills_index_provider=skills_service.skills_index_prompt
+            if settings.skills_enabled
+            else None,
+            second_brain_provider=second_brain_service.session_context,
         ),
     )
     terminal_runtime = TerminalRuntime(event_sink=event_bus.publish)
@@ -1741,6 +1784,35 @@ def build_application(settings: Settings | None = None) -> JarvisApplication:
     module_registry.register(FilesModule(file_navigator))
     module_registry.register_actions(action_registry)
     register_discovery_action(action_registry)
+    if settings.skills_enabled:
+        register_skill_actions(action_registry, skills_service)
+    mcp_configs = (
+        load_mcp_config_file(settings.resolved_mcp_config_path)
+        if settings.mcp_enabled
+        else []
+    )
+    mcp_manager = McpClientManager(mcp_configs)
+    if mcp_configs:
+        mcp_manager.register_discovered_actions(action_registry)
+    plugin_manager = PluginManager(
+        action_registry=action_registry,
+        hook_bus=plugin_hook_bus,
+        settings=settings,
+    )
+    if settings.plugins_enabled:
+        plugin_manager.load_directory(settings.resolved_plugins_dir)
+    subagent_delegator = SubagentDelegator(agent_controller.run)
+    register_delegation_actions(action_registry, subagent_delegator)
+    overlay_hub = OverlayHub()
+    register_overlay_actions(action_registry, overlay_hub)
+    gateway_service = GatewayService(
+        agent_controller.run,
+        approve_callback=action_executor.approve_confirmation,
+    )
+    if gemini_live_service is not None:
+        live_decls, live_dispatch = build_live_agent_delegation_bridge(agent_controller.run)
+        gemini_live_service._tool_declarations = live_decls  # noqa: SLF001
+        gemini_live_service._on_tool_call = live_dispatch  # noqa: SLF001
     module_registry.register_tools(tool_registry)
     module_registry.register_capabilities(capability_registry)
     install_cognitive_capabilities(capability_registry)
@@ -2036,6 +2108,9 @@ def build_application(settings: Settings | None = None) -> JarvisApplication:
     lifecycle_supervisor.register(
         "ops_runtime", start=ops_runtime_service.start, stop=ops_runtime_service.stop
     )
+    lifecycle_supervisor.register(
+        "mcp_runtime", start=lambda: None, stop=mcp_manager.close
+    )
     lifecycle_supervisor.configure_auto_recovery(
         "system_runtime",
         AutoRecoveryPolicy(
@@ -2089,6 +2164,15 @@ def build_application(settings: Settings | None = None) -> JarvisApplication:
         state_manager=state_manager,
         capability_registry=capability_registry,
         skills_service=skills_service,
+        mcp_manager=mcp_manager,
+        plugin_manager=plugin_manager,
+        subagent_delegator=subagent_delegator,
+        overlay_hub=overlay_hub,
+        gateway_service=gateway_service,
+        second_brain_service=second_brain_service,
+        trace_recorder=trace_recorder,
+        sandbox_runner=sandbox_runner,
+        gemini_live_service=gemini_live_service,
         action_registry=action_registry,
         action_router=router,
         action_executor=action_executor,

@@ -4,13 +4,15 @@ from pydantic import BaseModel, ConfigDict
 
 
 class Skill(BaseModel):
-    """A domain procedure loaded from disk, injected into prompts on relevance."""
+    """A domain procedure loaded from disk, exposed via index and on-demand view."""
 
     model_config = ConfigDict(frozen=True)
 
     name: str
     description: str
+    category: str = "general"
     triggers: tuple[str, ...] = ()
+    required_families: tuple[str, ...] = ()
     version: int = 1
     body: str
 

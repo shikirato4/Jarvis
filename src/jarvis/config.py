@@ -566,6 +566,10 @@ class Settings(BaseSettings):
     )
     skills_enabled: bool = True
     skills_dir: Path = Path("skills")
+    mcp_enabled: bool = True
+    mcp_config_path: Path = Path("mcp.json")
+    plugins_enabled: bool = True
+    plugins_dir: Path = Path("plugins")
     voice_clone_enabled: bool = True
     voice_clone_backend_default: str = ""
     voice_clone_profile_default: str = "jarvis_premium"
@@ -1037,6 +1041,20 @@ class Settings(BaseSettings):
     @property
     def resolved_skills_dir(self) -> Path:
         configured = self.skills_dir
+        if configured.is_absolute():
+            return configured
+        return self.resolved_workspace_root / configured
+
+    @property
+    def resolved_mcp_config_path(self) -> Path:
+        configured = self.mcp_config_path
+        if configured.is_absolute():
+            return configured
+        return self.resolved_workspace_root / configured
+
+    @property
+    def resolved_plugins_dir(self) -> Path:
+        configured = self.plugins_dir
         if configured.is_absolute():
             return configured
         return self.resolved_workspace_root / configured

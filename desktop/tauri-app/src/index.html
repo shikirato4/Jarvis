@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>JARVIS</title>
+<style>
+  :root {
+    --bg: #131313;
+    --bg-mid: #1c1b1b;
+    --header: #0e0e0e;
+    --panel: rgba(28, 27, 27, 0.96);
+    --user-bubble: #201f1f;
+    --border: rgba(132, 147, 150, 0.28);
+    --border-bright: rgba(0, 218, 243, 0.62);
+    --text: #e5e2e1;
+    --text-dim: rgba(186, 201, 204, 0.82);
+    --cyan: #00daf3;
+    --cyan-soft: rgba(0, 218, 243, 0.14);
+    --success: #5cf2c1;
+    --warn: #ffd166;
+    --alert: #ff7b9c;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100vh; background: var(--bg); color: var(--text);
+    font-family: "Inter", "Segoe UI", system-ui, sans-serif; font-size: 14px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    background: var(--header); border-bottom: 1px solid rgba(132, 147, 150, 0.18);
+    padding: 14px 20px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .brand h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: 5px; color: var(--cyan); }
+  .brand .sub { font-size: 11px; color: var(--text-dim); letter-spacing: 1.4px; margin-top: 2px; }
+  .controls { display: flex; align-items: center; gap: 8px; }
+  .pill, button, select {
+    background: transparent; color: var(--text); border: 1px solid var(--border);
+    border-radius: 4px; padding: 6px 10px; font-family: "Consolas", monospace; font-size: 12px;
+  }
+  button { cursor: pointer; border-color: var(--border-bright); color: var(--cyan); }
+  button:hover { background: var(--cyan-soft); }
+  button.active { background: rgba(92, 242, 193, 0.16); border-color: var(--success); color: var(--success); }
+  .layout { flex: 1; display: grid; grid-template-columns: 1fr 310px; min-height: 0; }
+  .chat-pane { display: flex; flex-direction: column; min-height: 0; padding: 16px 20px; }
+  .timeline { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding-right: 6px; }
+  .msg { padding: 10px 14px; border-radius: 4px; line-height: 1.5; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; max-width: 78%; background: var(--user-bubble); border: 1px solid rgba(132, 147, 150, 0.30); }
+  .msg.assistant { align-self: flex-start; max-width: 88%; background: transparent; border-left: 2px solid var(--cyan); padding-left: 12px; }
+  .msg.notice { align-self: center; font-family: "Consolas", monospace; font-size: 12px; color: var(--text-dim); background: rgba(32, 31, 31, 0.72); border: 1px solid var(--border); }
+  .composer {
+    margin-top: 12px; display: flex; gap: 8px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 4px; padding: 8px;
+  }
+  .composer input {
+    flex: 1; background: transparent; border: none; color: var(--text); outline: none; font-size: 14px;
+  }
+  aside {
+    border-left: 1px solid rgba(132, 147, 150, 0.18); background: #0e0e0e;
+    padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+  }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 10px 12px; }
+  .panel h3 { margin: 0 0 6px; font-family: "Consolas", monospace; font-size: 11px; color: var(--cyan); letter-spacing: 1.4px; text-transform: uppercase; }
+  .panel pre { margin: 0; font-family: "Consolas", monospace; font-size: 11px; color: var(--text-dim); white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>JARVIS</h1>
+    <div class="sub">COGNITIVE OS · TAURI 2 SHELL</div>
+  </div>
+  <div class="controls">
+    <select id="mode-select" title="Modo LLM">
+      <option value="local">LOCAL</option>
+      <option value="auto">AUTO</option>
+      <option value="nvidia_api">NVIDIA API</option>
+    </select>
+    <button id="btn-live" type="button">MODO LIVE: OFF</button>
+    <button id="btn-overlay" type="button">PROBAR OVERLAY</button>
+  </div>
+</header>
+<div class="layout">
+  <section class="chat-pane">
+    <div id="timeline" class="timeline">
+      <div class="msg notice">Conectado al nucleo local de JARVIS (http://127.0.0.1:8765).</div>
+    </div>
+    <form id="composer" class="composer">
+      <input id="prompt" type="text" placeholder="Escribe a JARVIS..." autocomplete="off" />
+      <button type="submit">ENVIAR</button>
+    </form>
+  </section>
+  <aside>
+    <div class="panel"><h3>Estado Live</h3><pre id="st-live">...</pre></div>
+    <div class="panel"><h3>MCP / Plugins</h3><pre id="st-ext">...</pre></div>
+    <div class="panel"><h3>Gateway / Second Brain</h3><pre id="st-gw">...</pre></div>
+    <div class="panel"><h3>Trazas</h3><pre id="st-traces">...</pre></div>
+  </aside>
+</div>
+<script>
+const API = 'http://127.0.0.1:8765';
+const timeline = document.getElementById('timeline');
+const btnLive = document.getElementById('btn-live');
+let liveActive = false;
+
+function addMsg(role, text) {
+  const div = document.createElement('div');
+  div.className = `msg ${role}`;
+  div.textContent = text;
+  timeline.appendChild(div);
+  timeline.scrollTop = timeline.scrollHeight;
+}
+
+async function refreshStatus() {
+  try {
+    const [live, mcp, plugins, gw, brain, traces] = await Promise.all([
+      fetch(`${API}/voice/live/status`).then(r => r.json()),
+      fetch(`${API}/mcp/status`).then(r => r.json()),
+      fetch(`${API}/plugins/status`).then(r => r.json()),
+      fetch(`${API}/gateway/status`).then(r => r.json()),
+      fetch(`${API}/second-brain/status`).then(r => r.json()),
+      fetch(`${API}/ops/traces`).then(r => r.json()),
+    ]);
+    liveActive = !!live.active;
+    btnLive.textContent = liveActive ? 'MODO LIVE: ON' : 'MODO LIVE: OFF';
+    btnLive.classList.toggle('active', liveActive);
+    document.getElementById('st-live').textContent = JSON.stringify(live, null, 2);
+    document.getElementById('st-ext').textContent = JSON.stringify({ mcp: mcp.server, plugins: plugins.loaded_count, hooks: plugins.hooks_total }, null, 2);
+    document.getElementById('st-gw').textContent = JSON.stringify({ paired: (gw.paired_chats || []).length, raw_read_only: brain.raw_read_only }, null, 2);
+    document.getElementById('st-traces').textContent = JSON.stringify({ calls: traces.total_tool_calls, ok_pct: traces.success_rate_pct }, null, 2);
+  } catch (err) {
+    document.getElementById('st-live').textContent = 'Backend desconectado: ' + err;
+  }
+}
+
+document.getElementById('mode-select').addEventListener('change', async (e) => {
+  const mode = e.target.value;
+  try {
+    const r = await fetch(`${API}/models/mode`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+    addMsg('notice', r.ok ? `Modo LLM cambiado a ${mode.toUpperCase()}.` : `Error cambiando modo (${r.status}).`);
+  } catch (err) { addMsg('notice', 'Error: ' + err); }
+});
+
+btnLive.addEventListener('click', async () => {
+  const op = liveActive ? 'stop' : 'start';
+  try {
+    const r = await fetch(`${API}/voice/live/${op}`, { method: 'POST' });
+    const data = await r.json();
+    if (!r.ok) addMsg('notice', 'Gemini Live: ' + (data.detail || JSON.stringify(data)));
+    else addMsg('notice', op === 'start' ? 'Modo Live iniciado (voz en vivo delegando acciones a tu modelo activo).' : 'Modo Live detenido.');
+  } catch (err) { addMsg('notice', 'Error Live: ' + err); }
+  refreshStatus();
+});
+
+document.getElementById('btn-overlay').addEventListener('click', async () => {
+  await fetch(`${API}/overlay/draw`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ marks: [{ kind: 'ring', x: 360, y: 240, radius: 38, tone: 'cyan' }] }),
+  });
+  addMsg('notice', 'Anillo de prueba enviado al Overlay.');
+});
+
+document.getElementById('composer').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = document.getElementById('prompt');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  addMsg('user', text);
+  try {
+    const r = await fetch(`${API}/orchestrate`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: text }),
+    });
+    const data = await r.json();
+    addMsg('assistant', data.response || data.answer || JSON.stringify(data, null, 2));
+  } catch (err) {
+    addMsg('notice', 'Error comunicando con JARVIS: ' + err);
+  }
+  refreshStatus();
+});
+
+refreshStatus();
+setInterval(refreshStatus, 5000);
+</script>
+</body>
+</html>

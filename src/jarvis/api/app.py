@@ -12,6 +12,11 @@ from jarvis.api.autonomy import install_autonomy_routes
 from jarvis.api.desktop_agent import install_desktop_agent_routes
 from jarvis.api.hud import install_hud_routes
 from jarvis.api.indexing import install_indexing_routes
+from jarvis.api.dashboard import install_dashboard_routes
+from jarvis.api.gateway import install_gateway_routes
+from jarvis.api.mcp import install_mcp_routes
+from jarvis.api.overlay import install_overlay_routes
+from jarvis.api.plugins import install_plugin_routes
 from jarvis.api.ops import install_ops_routes
 from jarvis.api.research import install_research_routes
 from jarvis.api.science import install_science_routes
@@ -391,6 +396,11 @@ def create_api_app() -> FastAPI:
     install_desktop_agent_routes(app, _get_jarvis)
     install_ops_routes(app, _get_jarvis)
     install_hud_routes(app, _get_jarvis)
+    install_mcp_routes(app, _get_jarvis)
+    install_overlay_routes(app, _get_jarvis)
+    install_plugin_routes(app, _get_jarvis)
+    install_gateway_routes(app, _get_jarvis)
+    install_dashboard_routes(app, _get_jarvis)
 
     return app
 

@@ -193,3 +193,149 @@ def test_skill_model_is_immutable() -> None:
 
     with pytest.raises(ValidationError):
         skill.name = "otro"  # type: ignore[misc]
+
+
+def test_registry_loads_skill_md_subdirectories_and_metadata(tmp_path: Path) -> None:
+    subdir = tmp_path / "browser-pro"
+    subdir.mkdir()
+    (subdir / "SKILL.md").write_text(
+        "---\n"
+        "name: browser-pro\n"
+        "description: Navegacion avanzada\n"
+        "category: web\n"
+        "requires: browser, web\n"
+        "triggers: navegar, pagina\n"
+        "---\n"
+        "Abre primero browser.open y lee [ref].",
+        encoding="utf-8",
+    )
+    # Duplicate name should be skipped with a warning.
+    (tmp_path / "dup.md").write_text(
+        "---\nname: browser-pro\ndescription: Duplicado\n---\nCuerpo duplicado.",
+        encoding="utf-8",
+    )
+
+    catalog = SkillRegistry().load_directory(tmp_path)
+
+    assert len(catalog.skills) == 1
+    assert catalog.skills[0].name == "browser-pro"
+    assert catalog.skills[0].category == "web"
+    assert catalog.skills[0].required_families == ("browser", "web")
+    assert any("duplicate" in warning.lower() for warning in catalog.warnings)
+
+
+def test_skills_index_prompt_filters_by_available_families_and_caches(tmp_path: Path) -> None:
+    _write_skill(
+        tmp_path,
+        "research.md",
+        "Usa research tools.",
+        extra="category: research\nrequires: web\n",
+    )
+    (tmp_path / "general.md").write_text(
+        "---\nname: general-helper\ndescription: Ayuda general\n---\nResponde claro.",
+        encoding="utf-8",
+    )
+    service = SkillService(SkillRegistry().load_directory(tmp_path))
+
+    full_index = service.skills_index_prompt({"web", "files"})
+    filtered_index = service.skills_index_prompt({"files"})
+
+    assert "<available_skills>" in full_index
+    assert "research-web: Investigacion web con validacion de citas" in full_index
+    assert "general-helper: Ayuda general" in full_index
+    # Filtered index hides skills whose required family is unavailable.
+    assert "research-web" not in filtered_index
+    assert "general-helper" in filtered_index
+    # Prefix-cache stability: repeated calls return the exact cached string.
+    assert service.skills_index_prompt({"files"}) is filtered_index
+
+
+def test_skill_actions_list_and_view_progressive_disclosure(tmp_path: Path) -> None:
+    from jarvis.actions.registry import ActionContext, ActionRegistry
+    from jarvis.skills_runtime import (
+        SKILLS_LIST_ACTION,
+        SKILLS_VIEW_ACTION,
+        register_skill_actions,
+    )
+
+    _write_skill(tmp_path, "research.md", "Paso 1: valida fuentes.\nPaso 2: cita.")
+    service = SkillService(SkillRegistry().load_directory(tmp_path))
+    registry = ActionRegistry()
+    register_skill_actions(registry, service)
+
+    ctx = ActionContext(
+        settings=None,  # type: ignore[arg-type]
+        memory=None,  # type: ignore[arg-type]
+        models=None,  # type: ignore[arg-type]
+        event_bus=None,  # type: ignore[arg-type]
+        logger=None,  # type: ignore[arg-type]
+        correlation_id="test-skills",
+    )
+    listed = registry.get(SKILLS_LIST_ACTION).handler(
+        ctx, registry.get(SKILLS_LIST_ACTION).payload_model()
+    )
+    assert listed.data["count"] == 1
+    assert listed.data["skills"][0]["name"] == "research-web"
+
+    viewed = registry.get(SKILLS_VIEW_ACTION).handler(
+        ctx, registry.get(SKILLS_VIEW_ACTION).payload_model(name="research-web")
+    )
+    assert viewed.data["found"] is True
+    assert "valida fuentes" in viewed.data["body"]
+
+    missing = registry.get(SKILLS_VIEW_ACTION).handler(
+        ctx, registry.get(SKILLS_VIEW_ACTION).payload_model(name="no-existe")
+    )
+    assert missing.data["found"] is False
+    assert "research-web" in missing.data["available"]
+
+
+def test_prompt_policy_places_stable_skills_index_before_schemas(tmp_path: Path) -> None:
+    from jarvis.agent_runtime.prompt_policy import SCHEMA_MARKER, SKILLS_INDEX_MARKER
+
+    _write_skill(tmp_path, "research.md", "Usa research tools.")
+    service = SkillService(SkillRegistry().load_directory(tmp_path))
+    policy = AgenticPromptPolicy(
+        skills_provider=service.skills_context,
+        skills_index_provider=service.skills_index_prompt,
+    )
+    messages = [
+        ModelMessage(role="system", content="Eres JARVIS."),
+        ModelMessage(role="user", content="hola"),
+    ]
+
+    composed = policy.compose(messages, [])
+    system_content = composed[0].content
+
+    assert SKILLS_INDEX_MARKER in system_content
+    assert "<available_skills>" in system_content
+    assert "research-web" in system_content
+    assert system_content.index(SKILLS_INDEX_MARKER) < system_content.index(SCHEMA_MARKER)
+    # Idempotency on recompose.
+    recomposed = policy.compose(composed, [])
+    assert recomposed[0].content.count(SKILLS_INDEX_MARKER) == 1
+
+
+def test_bootstrap_registers_skill_actions(tmp_path: Path) -> None:
+    from jarvis.bootstrap import build_application
+    from jarvis.skills_runtime import SKILLS_LIST_ACTION, SKILLS_VIEW_ACTION
+
+    skills_dir = tmp_path / "skills"
+    _write_skill(skills_dir, "research.md", "Usa research tools.")
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "runtime",
+        workspace_root=tmp_path,
+        skills_dir=skills_dir,
+        embeddings_enabled=False,
+        ui_backend_kind="in_memory",
+        system_backend_kind="in_memory",
+    )
+
+    app = build_application(settings)
+    try:
+        names = {action.name for action in app.action_registry.list_actions()}
+        assert SKILLS_LIST_ACTION in names
+        assert SKILLS_VIEW_ACTION in names
+    finally:
+        app.stop()
