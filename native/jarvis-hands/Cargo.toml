@@ -1,0 +1,8 @@
+[package]
+name = "jarvis-hands"
+version = "0.1.0"
+edition = "2021"
+description = "Native Windows UIA/Win32/OCR CLI helper for Jarvis Cognitive OS (1 command -> 1 JSON stdout)."
+
+[dependencies]
+serde_json = "1"

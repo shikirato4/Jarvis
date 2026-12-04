@@ -26,11 +26,13 @@ class ActionExecutor:
         *,
         security_gate: TypedActionSecurityGate | None = None,
         event_sink: EventSink | None = None,
+        hook_bus: Any | None = None,
         clock: Callable[[], float] = perf_counter,
     ) -> None:
         self._router = router
         self._security_gate = security_gate or TypedActionSecurityGate()
         self._event_sink = event_sink
+        self._hook_bus = hook_bus
         self._clock = clock
         self._completed: dict[tuple[str, str], ActionObservation] = {}
         self._idempotency: dict[tuple[str, str], ActionObservation] = {}
@@ -87,18 +89,42 @@ class ActionExecutor:
                 self._publish("deduplicated", request, observation.status)
                 return observation
 
+        if self._hook_bus is not None:
+            pre_state = self._hook_bus.emit(
+                "pre_tool_call",
+                {
+                    "action": request.action,
+                    "arguments": normalized_request.arguments,
+                    "run_id": request.run_id,
+                    "call_id": request.call_id,
+                },
+            )
+            if pre_state.get("block") is True:
+                observation = ActionObservation(
+                    run_id=request.run_id,
+                    call_id=request.call_id,
+                    action=request.action,
+                    status=ActionStatus.BLOCKED,
+                    message=str(
+                        pre_state.get("reason") or "Action blocked by plugin hook."
+                    ),
+                )
+                self._publish("blocked", request, observation.status)
+                return observation
+
         started_at = self._clock()
         self._publish("started", request, None)
         try:
+            execution_metadata = {
+                **request.metadata,
+                "agent_run_id": request.run_id,
+                "tool_call_id": request.call_id,
+            }
             receipt = self._router.execute(
                 request.action,
                 normalized_request.arguments,
                 correlation_id=request.correlation_id or request.run_id,
-                metadata={
-                    **request.metadata,
-                    "agent_run_id": request.run_id,
-                    "tool_call_id": request.call_id,
-                },
+                metadata=execution_metadata,
             )
         except ActionExecutionError:
             observation = self._failure(
@@ -131,6 +157,18 @@ class ActionExecutor:
         self._completed[call_key] = observation
         if request.idempotency_key and observation.status is ActionStatus.SUCCESS:
             self._idempotency[(request.action, request.idempotency_key)] = observation
+        if self._hook_bus is not None:
+            self._hook_bus.emit(
+                "post_tool_call",
+                {
+                    "action": request.action,
+                    "arguments": normalized_request.arguments,
+                    "run_id": request.run_id,
+                    "call_id": request.call_id,
+                    "status": str(observation.status),
+                    "latency_ms": observation.latency_ms,
+                },
+            )
         return observation
 
     def tool_schemas(self) -> list[dict[str, Any]]:
@@ -145,6 +183,21 @@ class ActionExecutor:
             }
             for definition in self._router.registry.list_actions()
         ]
+
+    def tool_semantics(self) -> dict[str, dict[str, Any]]:
+        """Return registry-owned retrieval metadata without changing wire schemas."""
+        return {
+            definition.name: {
+                "family": definition.name.split(".", 1)[0],
+                "operation": definition.name.rsplit(".", 1)[-1],
+                "aliases": definition.semantic_aliases,
+                "companions": definition.companion_names,
+                "risk": definition.risk.value,
+                "backend": definition.adapter,
+                "available": True,
+            }
+            for definition in self._router.registry.list_actions()
+        }
 
     def _failure(
         self,
